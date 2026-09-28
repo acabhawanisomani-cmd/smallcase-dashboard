@@ -610,7 +610,8 @@ SMALLCASE_GROUP = "smallcase"   # groups whose investable amount follows the pla
 
 
 APP_GROUP = "app recommendations"   # folios that carry a call book
-STATUS_COLOR = {"BUY": "#00e676", "HOLD": "#ffca28", "SELL": "#ff5252"}
+STATUS_COLOR = {"BUY": "#00e676", "HOLD": "#ffca28",
+                "PARTIAL PROFIT BOOKING": "#40c4ff", "SELL": "#ff5252"}
 
 
 def is_app_folio(sc: dict) -> bool:
@@ -726,6 +727,8 @@ def build_holdings_table(holdings_df: pd.DataFrame, total_amount: float,
             "Type": str(h.get("call_type") or "").replace("nan", ""),
             "Stars": _safe_int(h.get("star_rating")),
             "Status": str(h.get("call_status") or "BUY").replace("nan", "BUY"),
+            "Target": float(h.get("target_price") or 0)
+                      if not pd.isna(h.get("target_price") or 0) else 0.0,
             "Exit Date": h["exit_date"] if h["exit_date"] else "",
             "Exit Price": h["exit_price"] if h["exit_price"] else "",
         })
@@ -1588,19 +1591,21 @@ def _render_call_book(sc: dict, sc_id: int, table: pd.DataFrame):
             return
 
         n = lambda col, val: int((calls[col] == val).sum())
-        unrated = int((calls["Stars"] == 0).sum()) + int((calls["Type"] == "").sum())
-        c = st.columns(6)
+        unrated = int(((calls["Stars"] == 0) | (calls["Type"] == "")).sum())
+        c = st.columns(7)
         with c[0]:
             metric_card("Buy", str(n("Status", "BUY")), "profit")
         with c[1]:
             metric_card("Hold", str(n("Status", "HOLD")), "neutral")
         with c[2]:
-            metric_card("Sell", str(n("Status", "SELL")), "loss" if n("Status", "SELL") else "neutral")
+            metric_card("Partial Booked", str(n("Status", db.PARTIAL_PB)), "neutral")
         with c[3]:
-            metric_card("Investment", str(n("Type", "Investment")))
+            metric_card("Sell", str(n("Status", "SELL")), "loss" if n("Status", "SELL") else "neutral")
         with c[4]:
-            metric_card("Trading", str(n("Type", "Trading")))
+            metric_card("Investment", str(n("Type", "Investment")))
         with c[5]:
+            metric_card("Trading", str(n("Type", "Trading")))
+        with c[6]:
             metric_card("Needs Rating", str(unrated), "loss" if unrated else "profit")
 
         f1, f2, _ = st.columns([1, 1, 2])
@@ -1608,7 +1613,7 @@ def _render_call_book(sc: dict, sc_id: int, table: pd.DataFrame):
             ftype = st.selectbox("Type", ["All", "Investment", "Trading", "Not set"],
                                  key=f"cb_ft_{sc_id}")
         with f2:
-            fstat = st.selectbox("Call", ["All", "BUY", "HOLD", "SELL"], key=f"cb_fs_{sc_id}")
+            fstat = st.selectbox("Call", ["All"] + list(db.CALL_STATUSES), key=f"cb_fs_{sc_id}")
         view = calls
         if ftype == "Not set":
             view = view[view["Type"] == ""]
@@ -1627,12 +1632,16 @@ def _render_call_book(sc: dict, sc_id: int, table: pd.DataFrame):
             "Type": [t if t in db.CALL_TYPES else None for t in view["Type"]],
             "Rating": [STAR_LABELS.get(int(s)) for s in view["Stars"]],
             "Call": [s if s in db.CALL_STATUSES else "BUY" for s in view["Status"]],
+            "Target ₹": view["Target"].astype(float).values,
+            "CMP": view["Current Price"].astype(float).values,
             "P/L %": view["P/L %"].astype(float).values,
             "Weight %": view["Weightage %"].astype(float).values,
             "Note": [""] * len(view),
         })
-        st.caption("Change **Type**, **Rating** or **Call** and add a short **Note** "
-                   "explaining why — changes are dated and flow into the Weekly Update.")
+        st.caption("Change **Type**, **Rating**, **Call** or **Target** and add a short "
+                   "**Note** explaining why — changes are dated and flow into the "
+                   "Weekly Update. Reduce Position sets the call to *Partial Profit "
+                   "Booking* and Exit Position sets it to *Sell* automatically.")
         edited = st.data_editor(
             ed, hide_index=True, width="stretch", num_rows="fixed",
             key=f"cb_ed_{sc_id}_{ftype}_{fstat}",
@@ -1645,7 +1654,11 @@ def _render_call_book(sc: dict, sc_id: int, table: pd.DataFrame):
                     "Rating", options=list(STAR_LABELS.values()), width="small",
                     help="Confidence: 3, 5 or 7 stars"),
                 "Call": st.column_config.SelectboxColumn(
-                    "Call", options=list(db.CALL_STATUSES), width="small", required=True),
+                    "Call", options=list(db.CALL_STATUSES), width="medium", required=True),
+                "Target ₹": st.column_config.NumberColumn(
+                    "Target ₹ ✏️", min_value=0.0, step=0.5, format="₹%.2f",
+                    help="Target price for this call (0 = none). Revisions are logged."),
+                "CMP": st.column_config.NumberColumn(disabled=True, format="₹%.2f"),
                 "P/L %": st.column_config.NumberColumn(disabled=True, format="%.2f%%"),
                 "Weight %": st.column_config.NumberColumn(disabled=True, format="%.1f%%"),
                 "Note": st.column_config.TextColumn(
@@ -1672,6 +1685,10 @@ def _render_call_book(sc: dict, sc_id: int, table: pd.DataFrame):
                 ch["star_rating"] = STAR_FROM_LABEL.get(_nv(r["Rating"]), 0)
             if _nv(r["Call"]) and _nv(r["Call"]) != _nv(o["Call"]):
                 ch["call_status"] = _nv(r["Call"])
+            new_tg = r["Target ₹"]
+            new_tg = 0.0 if new_tg is None or pd.isna(new_tg) else round(float(new_tg), 2)
+            if abs(new_tg - float(o["Target ₹"] or 0)) > 0.004:
+                ch["target_price"] = new_tg
             if ch:
                 pending.append((int(r["ID"]), ch, _nv(r["Note"]) or ""))
 
@@ -1701,7 +1718,9 @@ def _render_call_book(sc: dict, sc_id: int, table: pd.DataFrame):
             if hist.empty:
                 st.caption("No changes recorded for this call yet.")
             else:
-                label = {"call_status": "Call", "star_rating": "Rating", "call_type": "Type"}
+                label = {"call_status": "Call", "star_rating": "Rating", "call_type": "Type",
+                         "target_price": "Target", "stop_loss": "Stop-loss",
+                         "weightage": "Weight"}
                 st.dataframe(pd.DataFrame({
                     "Date": hist["changed_on"].astype(str).str[:10],
                     "Changed": hist["field"].map(label).fillna(hist["field"]),
@@ -2191,10 +2210,12 @@ def render_smallcase(sc: dict):
                                                  format_func=lambda s: STAR_LABELS[s],
                                                  key=f"add_cstar_{sc_id}")
                     with cc3:
-                        add_status = st.selectbox("Call", list(db.CALL_STATUSES),
-                                                  key=f"add_cstat_{sc_id}")
+                        add_target = st.number_input("Target Price (₹) — optional",
+                                                     min_value=0.0, step=0.5, value=0.0,
+                                                     key=f"add_ctgt_{sc_id}")
+                    st.caption("New calls always start as **BUY**.")
                     new_call = {"call_type": add_type, "star_rating": int(add_stars),
-                                "call_status": add_status}
+                                "call_status": "BUY", "target_price": float(add_target)}
 
                 add_submitted = st.form_submit_button("Add Stock")
                 if add_submitted and ticker_input:
@@ -2352,7 +2373,14 @@ def render_smallcase(sc: dict):
         display_df["Call"] = table["Status"].values
         display_df["Rating"] = [stars_str(s) for s in table["Stars"]]
         display_df["Type"] = [t or "—" for t in table["Type"]]
+        display_df["Target"] = table["Target"].values
+        display_df["Upside %"] = [
+            round((tg / cp - 1) * 100, 2) if tg and cp else None
+            for tg, cp in zip(table["Target"], table["Current Price"])]
         final_cols = final_cols[:1] + ["Call", "Rating", "Type"] + final_cols[1:]
+        cp_at = final_cols.index("Current Price") + 1 if "Current Price" in final_cols \
+            else len(final_cols)
+        final_cols = final_cols[:cp_at] + ["Target", "Upside %"] + final_cols[cp_at:]
 
     display_df = display_df[[c for c in final_cols if c in display_df.columns]]
 
@@ -2382,9 +2410,11 @@ def render_smallcase(sc: dict):
     }
     if has_sl:
         fmt["Stop Loss"] = lambda x: f"₹{x:,.2f}" if isinstance(x, (int, float)) and x > 0 else ""
+    fmt["Target"] = lambda x: f"₹{x:,.2f}" if isinstance(x, (int, float)) and x > 0 else "—"
+    fmt["Upside %"] = lambda x: f"{x:+.1f}%" if isinstance(x, (int, float)) and not pd.isna(x) else "—"
     # Restrict to columns actually present in the chosen view
     fmt = {k: v for k, v in fmt.items() if k in display_df.columns}
-    pnl_cols = [c for c in ("P/L", "P/L %", "XIRR %", "Today Chg", "% Chg")
+    pnl_cols = [c for c in ("P/L", "P/L %", "XIRR %", "Today Chg", "% Chg", "Upside %")
                 if c in display_df.columns]
 
     # Keep the stock name visible while scrolling right (Streamlit >= 1.43)
@@ -2551,6 +2581,17 @@ def render_smallcase(sc: dict):
 
                     if updates:
                         db.update_holding(h_id, **updates)
+
+                        # App calls: stop-loss / weight revisions are subscriber news
+                        if is_app_folio(sc) and sel_row["Ticker"] != db.RESIDUAL_TICKER \
+                                and hasattr(db, "log_call_change"):
+                            today_s = date.today().strftime("%Y-%m-%d")
+                            if "stop_loss" in updates:
+                                db.log_call_change(h_id, sc_id, "stop_loss", cur["sl"],
+                                                   updates["stop_loss"], today_s)
+                            if "weightage" in updates:
+                                db.log_call_change(h_id, sc_id, "weightage", cur["wt"],
+                                                   updates["weightage"], today_s)
 
                         # Auto-rebalance LIQUIDCASE if weightage changed on a non-LIQUIDCASE stock
                         if "weightage" in updates and sel_row["Ticker"] != db.RESIDUAL_TICKER:
@@ -2753,6 +2794,22 @@ def render_smallcase(sc: dict):
                         pc3.metric("Units Sold", f"{sold_units:.2f}", f"@ ₹{red_exit_price:,.2f}")
                         pc4.metric("Sale Value", f"₹{sell_value:,.2f}")
 
+                    red_app = is_app_folio(sc)
+                    red_target, red_note = 0.0, ""
+                    if red_app:
+                        cur_tg = float(sel_row_red.get("Target") or 0)
+                        rt1, rt2 = st.columns([1, 2])
+                        with rt1:
+                            red_target = st.number_input(
+                                "Revised target for remaining (₹)", min_value=0.0, step=0.5,
+                                value=cur_tg, key=f"rtg_{sc_id}_{h_id_red}",
+                                help="Leave as is to keep the current target.")
+                        with rt2:
+                            red_note = st.text_input(
+                                "Note for subscribers (why)", key=f"rnote_{sc_id}_{h_id_red}",
+                                placeholder="e.g. Target 1 of ₹520 achieved; booking 50%")
+                        st.caption("The call will be set to **PARTIAL PROFIT BOOKING**.")
+
                     if st.form_submit_button("Reduce & Rebalance"):
                         if new_wt_red >= cur_red["wt"]:
                             st.error("New weightage must be lower than current. Use 'Add More' to increase.")
@@ -2769,7 +2826,20 @@ def render_smallcase(sc: dict):
                                               units=new_units_red)
 
                             # Log the partial SELL transaction
-                            db.log_transaction(h_id_red, sc_id, red_ticker, 'SELL', sold_units, red_exit_price, red_date_str)
+                            red_tid = db.log_transaction(h_id_red, sc_id, red_ticker, 'SELL',
+                                                         sold_units, red_exit_price, red_date_str)
+
+                            if red_app and hasattr(db, "update_call"):
+                                if red_note.strip() and red_tid:
+                                    db.set_transaction_rationale(red_tid, red_note.strip())
+                                # Status change is automatic (the trade line already says it)
+                                db.update_call(h_id_red, sc_id,
+                                               {"call_status": db.PARTIAL_PB},
+                                               red_date_str, is_auto=True)
+                                # A revised target is a deliberate decision — log it openly
+                                db.update_call(h_id_red, sc_id,
+                                               {"target_price": float(red_target)},
+                                               red_date_str, red_note.strip())
 
                             # Auto-rebalance LIQUIDCASE (freed weightage flows back)
                             rb = db.rebalance_residual(sc_id, total_amount,
@@ -2812,11 +2882,24 @@ def render_smallcase(sc: dict):
                                               value=float(fetched_exit_price),
                                               key=f"exp_{sc_id}_{h_id_exit}_{exit_date_str}",
                                               help="Auto-filled with opening price. Override if needed.")
+                exit_note = ""
+                if is_app_folio(sc):
+                    exit_note = st.text_input(
+                        "Note for subscribers (why)", key=f"exnote_{sc_id}_{h_id_exit}",
+                        placeholder="e.g. Final target achieved / stop-loss triggered")
+                    st.caption("The call will be set to **SELL**.")
                 if st.form_submit_button("Exit Position"):
                     if exit_price <= 0:
                         st.error("Please enter a valid exit price.")
                     else:
                         db.exit_holding(h_id_exit, exit_price, exit_date_str)
+                        if is_app_folio(sc) and hasattr(db, "update_call"):
+                            db.update_call(h_id_exit, sc_id, {"call_status": "SELL"},
+                                           exit_date_str, is_auto=True)
+                            if exit_note.strip():
+                                tid = db.get_last_transaction_id(h_id_exit, "SELL")
+                                if tid:
+                                    db.set_transaction_rationale(tid, exit_note.strip())
                         # Auto-rebalance LIQUIDCASE (freed weightage goes back)
                         if exit_ticker != db.RESIDUAL_TICKER:
                             liq_price_exit = fin.fetch_open_price(db.RESIDUAL_TICKER, exit_date_str) or 0.0
@@ -3246,6 +3329,27 @@ def classify_changes(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _money(v) -> str:
+    try:
+        return f"₹{float(v):,.2f}"
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _num(v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def change_label(change: str, group: str) -> str:
+    """App-call wording for trade types: a trim is partial profit booking."""
+    if (group or "").strip().lower() == APP_GROUP:
+        return {"TRIM": "PARTIAL PROFIT BOOKING", "EXIT": "EXIT (SELL)"}.get(change, change)
+    return change
+
+
 def describe_call_change(r) -> str:
     """'CALL CHANGE — Kross: BUY → HOLD' style line for a call_change_log row."""
     name = r.get("scrip_name") or r.get("ticker") or ""
@@ -3255,6 +3359,20 @@ def describe_call_change(r) -> str:
     if f == "star_rating":
         return (f"**RATING CHANGE** — {name}: {stars_str(old)} → "
                 f"**{stars_str(new)}**")
+    if f == "target_price":
+        if _num(old) <= 0:
+            return f"**TARGET SET** — {name}: **{_money(new)}**"
+        if _num(new) <= 0:
+            return f"**TARGET REMOVED** — {name} (was {_money(old)})"
+        return f"**TARGET REVISED** — {name}: {_money(old)} → **{_money(new)}**"
+    if f == "stop_loss":
+        if _num(old) <= 0:
+            return f"**STOP-LOSS SET** — {name}: **{_money(new)}**"
+        if _num(new) <= 0:
+            return f"**STOP-LOSS REMOVED** — {name} (was {_money(old)})"
+        return f"**STOP-LOSS REVISED** — {name}: {_money(old)} → **{_money(new)}**"
+    if f == "weightage":
+        return f"**WEIGHT CHANGE** — {name}: {_num(old):g}% → **{_num(new):g}%**"
     return f"**RECLASSIFIED** — {name}: {old or 'unclassified'} → **{new}**"
 
 
@@ -3291,11 +3409,13 @@ def build_update_text(week_start: date, week_end: date, commentary: str,
                     ["_o", "transaction_date"])
                 for _, r in fc.iterrows():
                     name = r["scrip_name"] or r["ticker"]
-                    line = f"**{r['Change']}** — {name}"
+                    line = f"**{change_label(r['Change'], grp)}** — {name}"
                     if r["price"]:
                         line += f" @ ₹{float(r['price']):,.2f}"
                     if r["Change"] in ("NEW ENTRY", "ADD") and r["weightage"]:
                         line += f" (weight {float(r['weightage']):.1f}%)"
+                    elif r["Change"] == "TRIM" and r["weightage"]:
+                        line += f" (remaining weight {float(r['weightage']):.1f}%)"
                     # App calls carry type + confidence
                     tags = []
                     if str(r.get("call_type") or "").strip():
@@ -3379,7 +3499,11 @@ def render_weekly_update():
         # setup, not news: keep it in call history but out of the update.
         first_set = (call_changes["field"].isin(["call_type", "star_rating"]) &
                      call_changes["old_value"].astype(str).str.strip().isin(["", "0"]))
-        call_changes = call_changes[~first_set]
+        # Automatic status flips (Reduce → Partial Profit Booking, Exit → Sell)
+        # are already told by the trade line itself.
+        auto = (call_changes["is_auto"].astype(int) == 1) if "is_auto" in call_changes \
+            else False
+        call_changes = call_changes[~(first_set | auto)]
 
     if not changes.empty:
         changes = changes[changes["group_name"].isin(groups)]
@@ -3432,7 +3556,7 @@ def render_weekly_update():
             view = pd.DataFrame({
                 "ID": fc["id"].astype(int),
                 "Date": fc["transaction_date"].astype(str).str[:10],
-                "Change": [f"{CHANGE_ICON[c]} {c}" for c in fc["Change"]],
+                "Change": [f"{CHANGE_ICON[c]} {change_label(c, grp)}" for c in fc["Change"]],
                 "Stock": fc["scrip_name"].fillna(fc["ticker"]),
                 "Units": fc["units"].astype(float),
                 "Price": fc["price"].astype(float),

@@ -476,6 +476,8 @@ def init_db():
             cur.execute("ALTER TABLE holdings ADD COLUMN IF NOT EXISTS call_type TEXT DEFAULT ''")
             cur.execute("ALTER TABLE holdings ADD COLUMN IF NOT EXISTS star_rating INTEGER DEFAULT 0")
             cur.execute("ALTER TABLE holdings ADD COLUMN IF NOT EXISTS call_status TEXT DEFAULT 'BUY'")
+            cur.execute("ALTER TABLE holdings ADD COLUMN IF NOT EXISTS target_price DOUBLE PRECISION DEFAULT 0")
+            cur.execute("ALTER TABLE call_change_log ADD COLUMN IF NOT EXISTS is_auto INTEGER DEFAULT 0")
         else:
             cur.execute("PRAGMA table_info(holdings)")
             h_cols = [r[1] for r in cur.fetchall()]
@@ -487,6 +489,11 @@ def init_db():
                 cur.execute("ALTER TABLE holdings ADD COLUMN star_rating INTEGER DEFAULT 0")
             if "call_status" not in h_cols:
                 cur.execute("ALTER TABLE holdings ADD COLUMN call_status TEXT DEFAULT 'BUY'")
+            if "target_price" not in h_cols:
+                cur.execute("ALTER TABLE holdings ADD COLUMN target_price REAL DEFAULT 0")
+            cur.execute("PRAGMA table_info(call_change_log)")
+            if "is_auto" not in [r[1] for r in cur.fetchall()]:
+                cur.execute("ALTER TABLE call_change_log ADD COLUMN is_auto INTEGER DEFAULT 0")
             cur.execute("PRAGMA table_info(smallcases)")
             s_cols = [r[1] for r in cur.fetchall()]
             if "group_name" not in s_cols:
@@ -936,53 +943,96 @@ def get_transactions(smallcase_id: int) -> pd.DataFrame:
 
 def log_transaction(holding_id: int, smallcase_id: int, ticker: str,
                     action: str, units: float, price: float, txn_date: str):
-    """Insert a single transaction row using the correct placeholder for the active DB backend."""
+    """Insert a single transaction row; returns its id."""
     conn = get_connection()
-    conn.cursor().execute(
-        f"INSERT INTO transactions (holding_id, smallcase_id, ticker, action, units, price, transaction_date) "
-        f"VALUES ({_ph(7)})",
-        (holding_id, smallcase_id, ticker, action, units, price, txn_date)
-    )
+    cur = conn.cursor()
+    sql = (f"INSERT INTO transactions (holding_id, smallcase_id, ticker, action, units, "
+           f"price, transaction_date) VALUES ({_ph(7)})")
+    args = (holding_id, smallcase_id, ticker, action, units, price, txn_date)
+    if _USE_PG:
+        cur.execute(sql + " RETURNING id", args)
+    else:
+        cur.execute(sql, args)
+    tid = _last_id(cur, "transactions")
     conn.commit()
     conn.close()
+    return tid
+
+
+def get_last_transaction_id(holding_id: int, action: str) -> int | None:
+    """Most recent transaction of a given action for a holding."""
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute(f"SELECT id FROM transactions WHERE holding_id = {_ph()} AND action = {_ph()} "
+                f"ORDER BY id DESC LIMIT 1", (holding_id, action))
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return None
+    return row[0] if isinstance(row, tuple) else row["id"]
 
 
 # ── App call book ───────────────────────────────────────────────────────────
 
 CALL_TYPES = ("Investment", "Trading")
-CALL_STATUSES = ("BUY", "HOLD", "SELL")
+PARTIAL_PB = "PARTIAL PROFIT BOOKING"
+CALL_STATUSES = ("BUY", "HOLD", PARTIAL_PB, "SELL")
 STAR_RATINGS = (3, 5, 7)
+CALL_FIELDS = ("call_type", "star_rating", "call_status", "target_price")
+
+
+def _same(old, new) -> bool:
+    """Compare stored vs new values tolerant of 5 vs '5' vs 5.0 and None vs ''."""
+    if old is None or old == "":
+        old = ""
+    if new is None or new == "":
+        new = ""
+    try:
+        return float(old) == float(new)
+    except (TypeError, ValueError):
+        return str(old) == str(new)
+
+
+def _fmt_val(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
 
 
 def update_call(holding_id: int, smallcase_id: int, changes: dict,
-                changed_on: str, rationale: str = "") -> int:
-    """Set call_type / star_rating / call_status on a holding and log every
-    field that actually changed, in one transaction. Returns #fields changed."""
-    allowed = {"call_type", "star_rating", "call_status"}
-    changes = {k: v for k, v in changes.items() if k in allowed}
+                changed_on: str, rationale: str = "", is_auto: bool = False) -> int:
+    """Set call type / rating / status / target on a holding and log every
+    field that actually changed, in one transaction. Returns #fields changed.
+
+    is_auto marks changes the app made itself (e.g. PARTIAL PROFIT BOOKING
+    after a Reduce) — the trade line already tells subscribers about those.
+    """
+    changes = {k: v for k, v in changes.items() if k in CALL_FIELDS}
     if not changes:
         return 0
     conn = get_connection()
     cur = conn.cursor()
     ph = _ph()
     try:
-        cur.execute(f"SELECT call_type, star_rating, call_status FROM holdings "
-                    f"WHERE id = {ph}", (holding_id,))
+        cur.execute(f"SELECT call_type, star_rating, call_status, target_price "
+                    f"FROM holdings WHERE id = {ph}", (holding_id,))
         row = _fetch_dict(cur)
         if not row:
             raise ValueError("Holding not found.")
         n = 0
         for field, new in changes.items():
             old = row.get(field)
-            if str(old if old is not None else "") == str(new if new is not None else ""):
+            if _same(old, new):
                 continue
             cur.execute(f"UPDATE holdings SET {field} = {ph}, updated_at = {_now_expr()} "
                         f"WHERE id = {ph}", (new, holding_id))
             cur.execute(
                 f"INSERT INTO call_change_log (holding_id, smallcase_id, field, "
-                f"old_value, new_value, changed_on, rationale) VALUES ({_ph(7)})",
-                (holding_id, smallcase_id, field, str(old or ""), str(new or ""),
-                 changed_on, rationale))
+                f"old_value, new_value, changed_on, rationale, is_auto) VALUES ({_ph(8)})",
+                (holding_id, smallcase_id, field, _fmt_val(old), _fmt_val(new),
+                 changed_on, rationale, 1 if is_auto else 0))
             n += 1
         conn.commit()
     except Exception:
@@ -993,6 +1043,22 @@ def update_call(holding_id: int, smallcase_id: int, changes: dict,
     return n
 
 
+def log_call_change(holding_id: int, smallcase_id: int, field: str, old, new,
+                    changed_on: str, rationale: str = "", is_auto: bool = False):
+    """Record a change the caller has already applied (e.g. a stop-loss or
+    weight edit from the Edit tab) so it reaches the weekly update."""
+    if _same(old, new):
+        return
+    conn = get_connection()
+    conn.cursor().execute(
+        f"INSERT INTO call_change_log (holding_id, smallcase_id, field, old_value, "
+        f"new_value, changed_on, rationale, is_auto) VALUES ({_ph(8)})",
+        (holding_id, smallcase_id, field, _fmt_val(old), _fmt_val(new),
+         changed_on, rationale, 1 if is_auto else 0))
+    conn.commit()
+    conn.close()
+
+
 def get_call_changes_between(start: str, end: str) -> pd.DataFrame:
     conn = get_connection()
     ph = _ph()
@@ -1000,6 +1066,7 @@ def get_call_changes_between(start: str, end: str) -> pd.DataFrame:
         f"""
         SELECT c.id, c.holding_id, c.smallcase_id, c.field, c.old_value,
                c.new_value, c.changed_on, COALESCE(c.rationale, '') AS rationale,
+               COALESCE(c.is_auto, 0) AS is_auto,
                s.name AS folio, COALESCE(s.group_name, '') AS group_name,
                h.scrip_name, h.ticker, h.star_rating, h.call_type
         FROM call_change_log c
