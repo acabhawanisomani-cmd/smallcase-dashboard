@@ -609,6 +609,32 @@ def build_portfolio_excel(table: pd.DataFrame, sc_name: str,
 SMALLCASE_GROUP = "smallcase"   # groups whose investable amount follows the platform rule
 
 
+APP_GROUP = "app recommendations"   # folios that carry a call book
+STATUS_COLOR = {"BUY": "#00e676", "HOLD": "#ffca28", "SELL": "#ff5252"}
+
+
+def is_app_folio(sc: dict) -> bool:
+    return (sc.get("group_name") or "").strip().lower() == APP_GROUP
+
+
+def stars_str(n) -> str:
+    """7 → '★★★★★★★' ; 0/blank → '—'."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return "—"
+    return "★" * n if n > 0 else "—"
+
+
+def _safe_int(v, default=0) -> int:
+    try:
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            return default
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def uses_min_investable(sc: dict) -> bool:
     return (sc.get("group_name") or "").strip().lower() == SMALLCASE_GROUP
 
@@ -697,6 +723,9 @@ def build_holdings_table(holdings_df: pd.DataFrame, total_amount: float,
             "Stop Loss": sl if sl > 0 else "",
             "🚨 SL Hit": "🚨 SL HIT" if sl_triggered else "",
             "_sl_triggered": sl_triggered,   # internal flag for row highlight
+            "Type": str(h.get("call_type") or "").replace("nan", ""),
+            "Stars": _safe_int(h.get("star_rating")),
+            "Status": str(h.get("call_status") or "BUY").replace("nan", "BUY"),
             "Exit Date": h["exit_date"] if h["exit_date"] else "",
             "Exit Price": h["exit_price"] if h["exit_price"] else "",
         })
@@ -1546,6 +1575,142 @@ def _parse_rw_xls(file_bytes: bytes):
     return scheme_name, holdings, date_range, meta
 
 
+STAR_LABELS = {3: "3 ★★★", 5: "5 ★★★★★", 7: "7 ★★★★★★★"}
+STAR_FROM_LABEL = {v: k for k, v in STAR_LABELS.items()}
+
+
+def _render_call_book(sc: dict, sc_id: int, table: pd.DataFrame):
+    """Call type, star rating (confidence) and live Buy/Hold/Sell per call."""
+    with st.container(border=True):
+        calls = table[table["Ticker"].str.upper() != db.RESIDUAL_TICKER].copy()
+        if calls.empty:
+            st.info("No calls in this folio yet.")
+            return
+
+        n = lambda col, val: int((calls[col] == val).sum())
+        unrated = int((calls["Stars"] == 0).sum()) + int((calls["Type"] == "").sum())
+        c = st.columns(6)
+        with c[0]:
+            metric_card("Buy", str(n("Status", "BUY")), "profit")
+        with c[1]:
+            metric_card("Hold", str(n("Status", "HOLD")), "neutral")
+        with c[2]:
+            metric_card("Sell", str(n("Status", "SELL")), "loss" if n("Status", "SELL") else "neutral")
+        with c[3]:
+            metric_card("Investment", str(n("Type", "Investment")))
+        with c[4]:
+            metric_card("Trading", str(n("Type", "Trading")))
+        with c[5]:
+            metric_card("Needs Rating", str(unrated), "loss" if unrated else "profit")
+
+        f1, f2, _ = st.columns([1, 1, 2])
+        with f1:
+            ftype = st.selectbox("Type", ["All", "Investment", "Trading", "Not set"],
+                                 key=f"cb_ft_{sc_id}")
+        with f2:
+            fstat = st.selectbox("Call", ["All", "BUY", "HOLD", "SELL"], key=f"cb_fs_{sc_id}")
+        view = calls
+        if ftype == "Not set":
+            view = view[view["Type"] == ""]
+        elif ftype != "All":
+            view = view[view["Type"] == ftype]
+        if fstat != "All":
+            view = view[view["Status"] == fstat]
+
+        if view.empty:
+            st.info("No calls match this filter.")
+            return
+
+        ed = pd.DataFrame({
+            "ID": view["ID"].astype(int).values,
+            "Stock": view["Scrip Name"].values,
+            "Type": [t if t in db.CALL_TYPES else None for t in view["Type"]],
+            "Rating": [STAR_LABELS.get(int(s)) for s in view["Stars"]],
+            "Call": [s if s in db.CALL_STATUSES else "BUY" for s in view["Status"]],
+            "P/L %": view["P/L %"].astype(float).values,
+            "Weight %": view["Weightage %"].astype(float).values,
+            "Note": [""] * len(view),
+        })
+        st.caption("Change **Type**, **Rating** or **Call** and add a short **Note** "
+                   "explaining why — changes are dated and flow into the Weekly Update.")
+        edited = st.data_editor(
+            ed, hide_index=True, width="stretch", num_rows="fixed",
+            key=f"cb_ed_{sc_id}_{ftype}_{fstat}",
+            column_config={
+                "ID": None,
+                "Stock": st.column_config.TextColumn(disabled=True, width="medium"),
+                "Type": st.column_config.SelectboxColumn(
+                    "Type", options=list(db.CALL_TYPES), width="small"),
+                "Rating": st.column_config.SelectboxColumn(
+                    "Rating", options=list(STAR_LABELS.values()), width="small",
+                    help="Confidence: 3, 5 or 7 stars"),
+                "Call": st.column_config.SelectboxColumn(
+                    "Call", options=list(db.CALL_STATUSES), width="small", required=True),
+                "P/L %": st.column_config.NumberColumn(disabled=True, format="%.2f%%"),
+                "Weight %": st.column_config.NumberColumn(disabled=True, format="%.1f%%"),
+                "Note": st.column_config.TextColumn(
+                    "Note (why) ✏️", width="large",
+                    help="Optional — the reason for this change"),
+            },
+        )
+
+        def _nv(v):
+            """Blank-ish editor value → None (editor may return None, NaN or '')."""
+            if v is None or (isinstance(v, float) and pd.isna(v)):
+                return None
+            v = str(v).strip()
+            return v or None
+
+        orig = ed.set_index("ID")
+        pending = []
+        for _, r in edited.iterrows():
+            o = orig.loc[int(r["ID"])]
+            ch = {}
+            if _nv(r["Type"]) != _nv(o["Type"]):
+                ch["call_type"] = _nv(r["Type"]) or ""
+            if _nv(r["Rating"]) != _nv(o["Rating"]):
+                ch["star_rating"] = STAR_FROM_LABEL.get(_nv(r["Rating"]), 0)
+            if _nv(r["Call"]) and _nv(r["Call"]) != _nv(o["Call"]):
+                ch["call_status"] = _nv(r["Call"])
+            if ch:
+                pending.append((int(r["ID"]), ch, _nv(r["Note"]) or ""))
+
+        s1, s2 = st.columns([1, 3])
+        with s1:
+            if st.button(f"💾 Save changes{f' ({len(pending)})' if pending else ''}",
+                         key=f"cb_save_{sc_id}", type="primary", disabled=not pending):
+                today = date.today().strftime("%Y-%m-%d")
+                for hid, ch, note in pending:
+                    db.update_call(hid, sc_id, ch, today, note)
+                st.success(f"Updated {len(pending)} call(s).")
+                st.rerun()
+
+        sells = calls[calls["Status"] == "SELL"]
+        if not sells.empty:
+            st.warning(
+                "🔴 Marked **SELL** but still held: "
+                + ", ".join(sells["Scrip Name"].head(8).tolist())
+                + ". Close them with **🚪 Exit Position** once the exit is done "
+                  "so realized P/L is booked.")
+
+        with st.expander("🕘 Call history"):
+            opts = {f"{r['Scrip Name']} ({r['Ticker']})": int(r["ID"])
+                    for _, r in calls.iterrows()}
+            pick = st.selectbox("Call", list(opts.keys()), key=f"cb_hist_{sc_id}")
+            hist = db.get_call_history(opts[pick])
+            if hist.empty:
+                st.caption("No changes recorded for this call yet.")
+            else:
+                label = {"call_status": "Call", "star_rating": "Rating", "call_type": "Type"}
+                st.dataframe(pd.DataFrame({
+                    "Date": hist["changed_on"].astype(str).str[:10],
+                    "Changed": hist["field"].map(label).fillna(hist["field"]),
+                    "From": hist["old_value"].replace("", "—"),
+                    "To": hist["new_value"].replace("", "—"),
+                    "Why": hist["rationale"],
+                }), width="stretch", hide_index=True)
+
+
 def _render_rw_import(sc: dict, sc_id: int, total_amount: float):
     """Render the R Wadiwala transaction statement import panel."""
     with st.container(border=True):
@@ -1924,6 +2089,10 @@ def render_smallcase(sc: dict):
     i += 1
     _panel_button("📰 News", "news", btn_cols[i],
                   "Latest headlines for the stocks in this folio")
+    if is_app_folio(sc):
+        i += 1
+        _panel_button("📋 Call Book", "calls", btn_cols[i],
+                      "Set call type, star rating and Buy / Hold / Sell for each call")
 
     if is_rw and active_panel == "rw":
         _render_rw_import(sc, sc_id, total_amount)
@@ -2010,6 +2179,23 @@ def render_smallcase(sc: dict):
                         help="Auto-filled with LIQUIDCASE opening price on same date. Override if needed."
                     )
 
+                new_call = None
+                if is_app_folio(sc):
+                    cc1, cc2, cc3 = st.columns(3)
+                    with cc1:
+                        add_type = st.selectbox("Call Type", list(db.CALL_TYPES),
+                                                key=f"add_ctype_{sc_id}")
+                    with cc2:
+                        add_stars = st.selectbox("Rating (confidence)",
+                                                 list(STAR_LABELS.keys()), index=1,
+                                                 format_func=lambda s: STAR_LABELS[s],
+                                                 key=f"add_cstar_{sc_id}")
+                    with cc3:
+                        add_status = st.selectbox("Call", list(db.CALL_STATUSES),
+                                                  key=f"add_cstat_{sc_id}")
+                    new_call = {"call_type": add_type, "star_rating": int(add_stars),
+                                "call_status": add_status}
+
                 add_submitted = st.form_submit_button("Add Stock")
                 if add_submitted and ticker_input:
                     ticker_clean = ticker_input.strip().upper()
@@ -2019,7 +2205,7 @@ def render_smallcase(sc: dict):
                     else:
                         units = manual_units
 
-                    db.add_holding(
+                    new_hid = db.add_holding(
                         smallcase_id=sc_id,
                         ticker=ticker_clean,
                         scrip_name=scrip_name if scrip_name else ticker_clean,
@@ -2030,6 +2216,10 @@ def render_smallcase(sc: dict):
                         units=units,
                         stop_loss=stop_loss_add,
                     )
+                    # Initial call settings — set directly, not logged as a
+                    # change (the new entry itself is already in Weekly Update)
+                    if new_call and new_hid:
+                        db.update_holding(new_hid, **new_call)
 
                     # Auto-rebalance LIQUIDCASE
                     if ticker_clean != db.RESIDUAL_TICKER:
@@ -2055,6 +2245,10 @@ def render_smallcase(sc: dict):
         _render_folio_news(sc, sc_id, holdings)
 
     table = build_holdings_table(holdings, total_amount, is_design)
+
+    if active_panel == "calls" and is_app_folio(sc) and not table.empty:
+        _render_call_book(sc, sc_id, table)
+
     if table.empty:
         st.warning("Could not build table. Check your data.")
         return
@@ -2152,6 +2346,14 @@ def render_smallcase(sc: dict):
     if not has_industry:
         final_cols = [c for c in final_cols if c != "Industry"]
 
+    # App calls: show call type, confidence and the live Buy/Hold/Sell signal
+    app_view = is_app_folio(sc)
+    if app_view:
+        display_df["Call"] = table["Status"].values
+        display_df["Rating"] = [stars_str(s) for s in table["Stars"]]
+        display_df["Type"] = [t or "—" for t in table["Type"]]
+        final_cols = final_cols[:1] + ["Call", "Rating", "Type"] + final_cols[1:]
+
     display_df = display_df[[c for c in final_cols if c in display_df.columns]]
 
     def _highlight_sl(row):
@@ -2196,11 +2398,19 @@ def render_smallcase(sc: dict):
     except TypeError:
         stock_col = st.column_config.LinkColumn("Stock 📈", **stock_col_kw)
 
+    styler = (display_df.style
+              .apply(_highlight_sl, axis=1)
+              .map(color_pnl, subset=pnl_cols)
+              .format(fmt))
+    if "Call" in display_df.columns:
+        styler = styler.map(
+            lambda v: f"color: {STATUS_COLOR.get(v, '#cfd8e3')}; font-weight: 700",
+            subset=["Call"])
+    if "Rating" in display_df.columns:
+        styler = styler.map(lambda v: "color: #d4af37", subset=["Rating"])
+
     st.dataframe(
-        display_df.style
-            .apply(_highlight_sl, axis=1)
-            .map(color_pnl, subset=pnl_cols)
-            .format(fmt),
+        styler,
         width="stretch", hide_index=True,
         height=min(560, 50 + 35 * len(display_df)),
         column_config={"Stock": stock_col},
@@ -3036,10 +3246,25 @@ def classify_changes(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def describe_call_change(r) -> str:
+    """'CALL CHANGE — Kross: BUY → HOLD' style line for a call_change_log row."""
+    name = r.get("scrip_name") or r.get("ticker") or ""
+    f, old, new = r["field"], str(r["old_value"] or ""), str(r["new_value"] or "")
+    if f == "call_status":
+        return f"**CALL CHANGE** — {name}: {old or '—'} → **{new}**"
+    if f == "star_rating":
+        return (f"**RATING CHANGE** — {name}: {stars_str(old)} → "
+                f"**{stars_str(new)}**")
+    return f"**RECLASSIFIED** — {name}: {old or 'unclassified'} → **{new}**"
+
+
 def build_update_text(week_start: date, week_end: date, commentary: str,
                       changes: pd.DataFrame, notes: pd.DataFrame,
-                      groups: list[str]) -> str:
+                      groups: list[str],
+                      call_changes: pd.DataFrame | None = None) -> str:
     """Subscriber-ready weekly note in plain markdown."""
+    if call_changes is None:
+        call_changes = pd.DataFrame()
     lines = [f"# Weekly Portfolio Update",
              f"**{week_start.strftime('%d %b')} – {week_end.strftime('%d %b %Y')}**", ""]
     if commentary.strip():
@@ -3049,12 +3274,15 @@ def build_update_text(week_start: date, week_end: date, commentary: str,
     for grp in groups:
         g_ch = changes[changes["group_name"] == grp] if not changes.empty else changes
         g_nt = notes[notes["group_name"] == grp] if not notes.empty else notes
-        if g_ch.empty and g_nt.empty:
+        g_cc = (call_changes[call_changes["group_name"] == grp]
+                if not call_changes.empty else call_changes)
+        if g_ch.empty and g_nt.empty and g_cc.empty:
             continue
         any_change = True
         lines += [f"## {grp}", ""]
         folios = sorted(set(g_ch["folio"].tolist() if not g_ch.empty else []) |
-                        set(g_nt["folio"].tolist() if not g_nt.empty else []))
+                        set(g_nt["folio"].tolist() if not g_nt.empty else []) |
+                        set(g_cc["folio"].tolist() if not g_cc.empty else []))
         for folio in folios:
             lines += [f"### {folio}", ""]
             fc = g_ch[g_ch["folio"] == folio] if not g_ch.empty else g_ch
@@ -3068,9 +3296,22 @@ def build_update_text(week_start: date, week_end: date, commentary: str,
                         line += f" @ ₹{float(r['price']):,.2f}"
                     if r["Change"] in ("NEW ENTRY", "ADD") and r["weightage"]:
                         line += f" (weight {float(r['weightage']):.1f}%)"
+                    # App calls carry type + confidence
+                    tags = []
+                    if str(r.get("call_type") or "").strip():
+                        tags.append(str(r["call_type"]))
+                    if _safe_int(r.get("star_rating")) > 0 and r["Change"] == "NEW ENTRY":
+                        tags.append(stars_str(r["star_rating"]))
+                    if tags and r["Change"] == "NEW ENTRY":
+                        line += f" · {' · '.join(tags)}"
                     lines.append("- " + line)
                     if str(r["rationale"]).strip():
                         lines.append(f"  - *Rationale:* {str(r['rationale']).strip()}")
+            fcc = g_cc[g_cc["folio"] == folio] if not g_cc.empty else g_cc
+            for _, r in fcc.iterrows():
+                lines.append("- " + describe_call_change(r))
+                if str(r["rationale"]).strip():
+                    lines.append(f"  - *Rationale:* {str(r['rationale']).strip()}")
             fn = g_nt[g_nt["folio"] == folio] if not g_nt.empty else g_nt
             for _, n in fn.iterrows():
                 lines.append(f"- **UPDATE** — {n['change_text']}")
@@ -3127,9 +3368,18 @@ def render_weekly_update():
     try:
         changes = db.get_changes_between(s, e)
         notes = db.get_portfolio_notes(s, e)
+        call_changes = (db.get_call_changes_between(s, e)
+                        if hasattr(db, "get_call_changes_between") else pd.DataFrame())
     except Exception as ex:
         st.error(f"Could not load changes: {ex}")
         return
+    if not call_changes.empty:
+        call_changes = call_changes[call_changes["group_name"].isin(groups)]
+        # First-time classification (blank → Investment, unrated → 5★) is
+        # setup, not news: keep it in call history but out of the update.
+        first_set = (call_changes["field"].isin(["call_type", "star_rating"]) &
+                     call_changes["old_value"].astype(str).str.strip().isin(["", "0"]))
+        call_changes = call_changes[~first_set]
 
     if not changes.empty:
         changes = changes[changes["group_name"].isin(groups)]
@@ -3148,6 +3398,8 @@ def render_weekly_update():
         missing += int((changes["rationale"].astype(str).str.strip() == "").sum())
     if not notes.empty:
         missing += int((notes["rationale"].astype(str).str.strip() == "").sum())
+    if not call_changes.empty:
+        missing += int((call_changes["rationale"].astype(str).str.strip() == "").sum())
 
     m1, m2, m3, m4 = st.columns(4)
     with m1:
@@ -3214,6 +3466,40 @@ def render_weekly_update():
                 for tid, txt in dirty.items():
                     db.set_transaction_rationale(tid, txt.strip())
                 st.success(f"Saved {len(dirty)} rationale(s) for {folio}.")
+                st.rerun()
+
+    # ── App call changes (Buy/Hold/Sell, rating, type) ──────────────────────
+    if not call_changes.empty:
+        st.markdown("---")
+        st.subheader("Call changes")
+        st.caption("Buy / Hold / Sell, star-rating and type changes made in the "
+                   "Call Book this week.")
+        for folio in sorted(call_changes["folio"].unique()):
+            fcc = call_changes[call_changes["folio"] == folio]
+            cview = pd.DataFrame({
+                "ID": fcc["id"].astype(int).values,
+                "Date": fcc["changed_on"].astype(str).str[:10].values,
+                "Change": [describe_call_change(r).replace("**", "")
+                           for _, r in fcc.iterrows()],
+                "Rationale": fcc["rationale"].fillna("").astype(str).values,
+            })
+            st.markdown(f"**{folio}**")
+            ced = st.data_editor(
+                cview, hide_index=True, width="stretch", num_rows="fixed",
+                key=f"wu_cc_{wkey}_{folio}",
+                column_config={
+                    "ID": None,
+                    "Date": st.column_config.TextColumn(disabled=True, width="small"),
+                    "Change": st.column_config.TextColumn(disabled=True, width="large"),
+                    "Rationale": st.column_config.TextColumn("Rationale ✏️", width="large"),
+                })
+            cbefore = dict(zip(cview["ID"], cview["Rationale"]))
+            cdirty = {int(i): str(r) for i, r in zip(ced["ID"], ced["Rationale"])
+                      if str(r) != str(cbefore.get(i, ""))}
+            if st.button(f"💾 Save rationale{f' ({len(cdirty)})' if cdirty else ''}",
+                         key=f"wu_cc_save_{wkey}_{folio}", disabled=not cdirty):
+                for cid_, txt in cdirty.items():
+                    db.set_call_change_rationale(cid_, txt.strip())
                 st.rerun()
 
     # ── Manual updates (changes that aren't trades) ────────────────────────
@@ -3287,7 +3573,7 @@ def render_weekly_update():
     if missing:
         st.warning(f"⚠️ {missing} change(s) have no rationale yet — they'll go out "
                    f"without an explanation.")
-    text = build_update_text(ws, we, saved_c, changes, notes, groups)
+    text = build_update_text(ws, we, saved_c, changes, notes, groups, call_changes)
     with st.container(border=True):
         st.markdown(text)
     st.caption("Plain-text version — select all and copy, or download:")

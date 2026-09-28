@@ -437,17 +437,56 @@ def init_db():
             )
         """)
 
+    # ── App call book: history of status / rating / type changes ────────────
+    if _USE_PG:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS call_change_log (
+                id SERIAL PRIMARY KEY,
+                holding_id INTEGER NOT NULL REFERENCES holdings(id) ON DELETE CASCADE,
+                smallcase_id INTEGER NOT NULL REFERENCES smallcases(id) ON DELETE CASCADE,
+                field TEXT NOT NULL,
+                old_value TEXT DEFAULT '',
+                new_value TEXT DEFAULT '',
+                changed_on TEXT NOT NULL,
+                rationale TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT NOW()
+            )
+        """)
+    else:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS call_change_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                holding_id INTEGER NOT NULL REFERENCES holdings(id) ON DELETE CASCADE,
+                smallcase_id INTEGER NOT NULL REFERENCES smallcases(id) ON DELETE CASCADE,
+                field TEXT NOT NULL,
+                old_value TEXT DEFAULT '',
+                new_value TEXT DEFAULT '',
+                changed_on TEXT NOT NULL,
+                rationale TEXT DEFAULT '',
+                created_at TEXT DEFAULT (datetime('now','localtime'))
+            )
+        """)
+
     # ── Migrations: add columns that didn't exist in older schema ──
     try:
         if _USE_PG:
             cur.execute("ALTER TABLE holdings ADD COLUMN IF NOT EXISTS stop_loss DOUBLE PRECISION DEFAULT 0")
             cur.execute("ALTER TABLE smallcases ADD COLUMN IF NOT EXISTS group_name TEXT DEFAULT ''")
             cur.execute("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS rationale TEXT DEFAULT ''")
+            cur.execute("ALTER TABLE holdings ADD COLUMN IF NOT EXISTS call_type TEXT DEFAULT ''")
+            cur.execute("ALTER TABLE holdings ADD COLUMN IF NOT EXISTS star_rating INTEGER DEFAULT 0")
+            cur.execute("ALTER TABLE holdings ADD COLUMN IF NOT EXISTS call_status TEXT DEFAULT 'BUY'")
         else:
             cur.execute("PRAGMA table_info(holdings)")
             h_cols = [r[1] for r in cur.fetchall()]
             if "stop_loss" not in h_cols:
                 cur.execute("ALTER TABLE holdings ADD COLUMN stop_loss REAL DEFAULT 0")
+            if "call_type" not in h_cols:
+                cur.execute("ALTER TABLE holdings ADD COLUMN call_type TEXT DEFAULT ''")
+            if "star_rating" not in h_cols:
+                cur.execute("ALTER TABLE holdings ADD COLUMN star_rating INTEGER DEFAULT 0")
+            if "call_status" not in h_cols:
+                cur.execute("ALTER TABLE holdings ADD COLUMN call_status TEXT DEFAULT 'BUY'")
             cur.execute("PRAGMA table_info(smallcases)")
             s_cols = [r[1] for r in cur.fetchall()]
             if "group_name" not in s_cols:
@@ -908,6 +947,92 @@ def log_transaction(holding_id: int, smallcase_id: int, ticker: str,
     conn.close()
 
 
+# ── App call book ───────────────────────────────────────────────────────────
+
+CALL_TYPES = ("Investment", "Trading")
+CALL_STATUSES = ("BUY", "HOLD", "SELL")
+STAR_RATINGS = (3, 5, 7)
+
+
+def update_call(holding_id: int, smallcase_id: int, changes: dict,
+                changed_on: str, rationale: str = "") -> int:
+    """Set call_type / star_rating / call_status on a holding and log every
+    field that actually changed, in one transaction. Returns #fields changed."""
+    allowed = {"call_type", "star_rating", "call_status"}
+    changes = {k: v for k, v in changes.items() if k in allowed}
+    if not changes:
+        return 0
+    conn = get_connection()
+    cur = conn.cursor()
+    ph = _ph()
+    try:
+        cur.execute(f"SELECT call_type, star_rating, call_status FROM holdings "
+                    f"WHERE id = {ph}", (holding_id,))
+        row = _fetch_dict(cur)
+        if not row:
+            raise ValueError("Holding not found.")
+        n = 0
+        for field, new in changes.items():
+            old = row.get(field)
+            if str(old if old is not None else "") == str(new if new is not None else ""):
+                continue
+            cur.execute(f"UPDATE holdings SET {field} = {ph}, updated_at = {_now_expr()} "
+                        f"WHERE id = {ph}", (new, holding_id))
+            cur.execute(
+                f"INSERT INTO call_change_log (holding_id, smallcase_id, field, "
+                f"old_value, new_value, changed_on, rationale) VALUES ({_ph(7)})",
+                (holding_id, smallcase_id, field, str(old or ""), str(new or ""),
+                 changed_on, rationale))
+            n += 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        conn.close()
+        raise
+    conn.close()
+    return n
+
+
+def get_call_changes_between(start: str, end: str) -> pd.DataFrame:
+    conn = get_connection()
+    ph = _ph()
+    df = pd.read_sql_query(
+        f"""
+        SELECT c.id, c.holding_id, c.smallcase_id, c.field, c.old_value,
+               c.new_value, c.changed_on, COALESCE(c.rationale, '') AS rationale,
+               s.name AS folio, COALESCE(s.group_name, '') AS group_name,
+               h.scrip_name, h.ticker, h.star_rating, h.call_type
+        FROM call_change_log c
+        JOIN smallcases s ON s.id = c.smallcase_id
+        LEFT JOIN holdings h ON h.id = c.holding_id
+        WHERE c.changed_on >= {ph} AND c.changed_on <= {ph}
+        ORDER BY s.name, c.changed_on, c.id
+        """,
+        conn, params=(start, end),
+    )
+    conn.close()
+    return df
+
+
+def set_call_change_rationale(change_id: int, rationale: str):
+    conn = get_connection()
+    ph = _ph()
+    conn.cursor().execute(f"UPDATE call_change_log SET rationale = {ph} WHERE id = {ph}",
+                          (rationale, change_id))
+    conn.commit()
+    conn.close()
+
+
+def get_call_history(holding_id: int) -> pd.DataFrame:
+    conn = get_connection()
+    df = pd.read_sql_query(
+        f"SELECT field, old_value, new_value, changed_on, rationale "
+        f"FROM call_change_log WHERE holding_id = {_ph()} ORDER BY changed_on DESC, id DESC",
+        conn, params=(holding_id,))
+    conn.close()
+    return df
+
+
 # ── Weekly subscriber update ────────────────────────────────────────────────
 
 def get_changes_between(start: str, end: str) -> pd.DataFrame:
@@ -921,7 +1046,9 @@ def get_changes_between(start: str, end: str) -> pd.DataFrame:
                t.price, t.transaction_date,
                COALESCE(t.rationale, '') AS rationale,
                s.name AS folio, COALESCE(s.group_name, '') AS group_name,
-               h.scrip_name, h.weightage, h.is_active, h.exit_date, h.buy_date
+               h.scrip_name, h.weightage, h.is_active, h.exit_date, h.buy_date,
+               COALESCE(h.call_type, '') AS call_type,
+               COALESCE(h.star_rating, 0) AS star_rating
         FROM transactions t
         JOIN smallcases s ON s.id = t.smallcase_id
         LEFT JOIN holdings h ON h.id = t.holding_id
