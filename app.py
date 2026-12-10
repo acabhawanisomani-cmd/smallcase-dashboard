@@ -1514,6 +1514,30 @@ def _parse_rw_xls(file_bytes: bytes):
             return None
         return -f if neg else f
 
+    # Locate columns by their HEADING, not position. R Wadiwala has changed the
+    # layout before (Service Charge / STT / Other Charges were inserted before
+    # Net Amount, which silently turned every buy cost into 0 when columns
+    # were read by position).
+    col = {'date': 1, 'type': 2, 'qty': 3, 'rate': 4, 'amount': 5}   # legacy layout
+    for _, hrow in df.head(10).iterrows():
+        cells = [_re.sub(r'[^a-z]', '', str(c).lower()) for c in hrow.tolist()]
+        if 'scripname' in cells and 'quantity' in cells:
+            def _find(*names):
+                for n in names:
+                    if n in cells:
+                        return cells.index(n)
+                return None
+            found = {
+                'date': _find('transactiondate', 'tradedate', 'date'),
+                'type': _find('buysell', 'transactiontype', 'type'),
+                'qty': _find('quantity', 'qty'),
+                'rate': _find('netrate', 'rate', 'price'),
+                'amount': _find('netamount', 'amount', 'value'),
+            }
+            col.update({k: v for k, v in found.items() if v is not None})
+            break
+    ci = col
+
     # Parse transaction rows
     data_rows, current_group = [], None
     skipped_rows = []
@@ -1523,17 +1547,19 @@ def _parse_rw_xls(file_bytes: bytes):
             current_group = val.replace('Group:', '').strip()
         elif val in ('Group Total', 'Grand Total') or 'Client:' in val or val == 'Scrip Name':
             continue
-        elif pd.notna(row[1]) and str(row[1]).strip() not in ('Transaction Date', 'NaN', 'nan', ''):
-            qty, rate, amount = _num(row[3]), _num(row[4]), _num(row[5])
+        elif pd.notna(row[ci['date']]) and \
+                str(row[ci['date']]).strip() not in ('Transaction Date', 'NaN', 'nan', ''):
+            qty, rate, amount = _num(row[ci['qty']]), _num(row[ci['rate']]), _num(row[ci['amount']])
             if qty is None or amount is None:
                 # Never drop silently — a discarded row corrupts the holdings.
-                skipped_rows.append(f"{val} | {row[1]} | qty={row[3]!r} amt={row[5]!r}")
+                skipped_rows.append(f"{val} | {row[ci['date']]} | qty={row[ci['qty']]!r} "
+                                    f"amt={row[ci['amount']]!r}")
                 continue
             data_rows.append({
                 'group': current_group,
                 'scrip': val,
-                'date': str(row[1]).strip(),
-                'type': str(row[2]).strip(),
+                'date': str(row[ci['date']]).strip(),
+                'type': str(row[ci['type']]).strip(),
                 'qty': qty,
                 'rate': rate if rate is not None else 0.0,
                 'amount': amount,
@@ -1551,10 +1577,11 @@ def _parse_rw_xls(file_bytes: bytes):
         if s not in hmap:
             hmap[s] = {'buy_qty': 0.0, 'buy_amt': 0.0, 'sell_qty': 0.0}
             hmap_group[s] = r.get('group') or ''
-        if r['type'] == 'Buy':
+        kind = r['type'].strip().lower()
+        if kind in ('buy', 'b', 'purchase'):
             hmap[s]['buy_qty'] += r['qty']
             hmap[s]['buy_amt'] += abs(r['amount'])
-        elif r['type'] in ('Sale', 'Sell'):
+        elif kind in ('sale', 'sell', 's'):
             hmap[s]['sell_qty'] += r['qty']
 
     holdings = []
@@ -1861,6 +1888,17 @@ def _render_rw_import(sc: dict, sc_id: int, total_amount: float):
 
             total_invested = float(to_import['Invested (₹)'].sum())
 
+            # A zero buy price means the amounts weren't read — importing would
+            # wipe the folio's Invested figure. Refuse rather than save it.
+            zero_cost = to_import[to_import['Avg Cost (₹)'] <= 0]
+            if not zero_cost.empty:
+                st.error(
+                    f"⛔ {len(zero_cost)} holding(s) came out with a ₹0 buy price: "
+                    + ", ".join(zero_cost['Scrip Name'].head(6).tolist())
+                    + ". The statement's amount column wasn't read correctly, so the "
+                      "import is blocked to protect your existing data."
+                )
+
             col_info, col_btn = st.columns([3, 1])
             with col_info:
                 st.markdown(
@@ -1868,7 +1906,7 @@ def _render_rw_import(sc: dict, sc_id: int, total_amount: float):
                     f"Total invested: **₹{total_invested:,.2f}**"
                 )
             with col_btn:
-                can_import = missing_tickers.empty and not to_import.empty
+                can_import = missing_tickers.empty and not to_import.empty and zero_cost.empty
                 if st.button(
                     "✅ Confirm Import",
                     key=f"rw_confirm_{sc_id}",
