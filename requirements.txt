@@ -6,6 +6,10 @@ streamlit>=1.30.0
 numpy==1.26.4
 pandas==2.2.3
 scipy==1.13.1
+# pyarrow powers every st.dataframe. 26.x refuses to import on numpy 1.x
+# ("pyarrow requires NumPy 2.0 or newer"); 24.0.0 is the newest that accepts
+# numpy 1.26 and that streamlit allows (it excludes 25.0.0).
+pyarrow==24.0.0
 # yfinance removed entirely â€” it pulls native C-extensions (curl_cffi,
 # frozendict) that segfault on Streamlit Cloud. Prices are now fetched with
 # plain `requests` against Yahoo's public JSON endpoint (see finance.py).
