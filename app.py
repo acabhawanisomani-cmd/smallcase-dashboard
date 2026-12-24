@@ -671,6 +671,60 @@ def smallcase_min_investable(holdings_df: pd.DataFrame) -> dict | None:
     return best
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def _search_symbols(text: str) -> list[tuple[str, str]]:
+    """Indian listings matching a company name: [(ticker, company)], one per
+    company code. NSE is preferred and stored bare; BSE-only keeps '.BO'."""
+    import requests
+    resp = requests.get("https://query1.finance.yahoo.com/v1/finance/search",
+                        params={"q": fin.clean_company_name(text) or text,
+                                "quotesCount": 10, "newsCount": 0},
+                        headers=fin._YHEADERS, timeout=10)
+    resp.raise_for_status()
+    found: dict[str, tuple[str, str]] = {}
+    for q in resp.json().get("quotes", []):
+        sym = str(q.get("symbol") or "").upper()
+        if not sym.endswith((".NS", ".BO")):
+            continue
+        base = sym[:-3]
+        base = base[:-3] if base.endswith("-SM") else base
+        if base.endswith("-BL"):            # block-deal window, not a listing
+            continue
+        name = q.get("longname") or q.get("shortname") or base
+        if sym.endswith(".NS") or base not in found:
+            found[base] = (base if sym.endswith(".NS") else sym, name)
+    return list(found.values())
+
+
+def match_ticker(text: str) -> dict:
+    """Turn what the user typed (symbol OR company name) into a priced ticker.
+
+    Returns {ticker, name, options}. ticker is '' when nothing matched or when
+    several companies did; it is never guessed between them, because e.g.
+    'HEG LIMITED' matches both HEGRAPHITE and HEGAM.
+    """
+    text = str(text or "").strip().upper()
+    hit = fin.resolve_ticker(text)
+    if hit["ok"]:
+        return {"ticker": text, "name": hit["name"], "options": []}
+    try:
+        options = _search_symbols(text)
+    except Exception:
+        options = []
+    if len(options) == 1 and fin.resolve_ticker(options[0][0])["ok"]:
+        return {"ticker": options[0][0], "name": options[0][1], "options": options}
+    return {"ticker": "", "name": "", "options": options}
+
+
+def show_ticker_problem(text: str, options: list):
+    if options:
+        st.error(f"**{text}** is not a ticker symbol. Enter the right one in the Ticker box: "
+                 + ", ".join(f"**{t}** ({n})" for t, n in options[:6]))
+    else:
+        st.error(f"No live price found for **{text}**. Use the exchange symbol "
+                 "(e.g. HIKAL, not HIKAL LTD), and add .BO for BSE-only stocks.")
+
+
 def build_holdings_table(holdings_df: pd.DataFrame, total_amount: float,
                          is_design: bool = False) -> pd.DataFrame:
     """Build the full calculated holdings table with live data."""
@@ -724,6 +778,7 @@ def build_holdings_table(holdings_df: pd.DataFrame, total_amount: float,
             "Stop Loss": sl if sl > 0 else "",
             "🚨 SL Hit": "🚨 SL HIT" if sl_triggered else "",
             "_sl_triggered": sl_triggered,   # internal flag for row highlight
+            "_no_price": ld["current_price"] <= 0,   # showing cost, not market
             "Type": str(h.get("call_type") or "").replace("nan", ""),
             "Stars": _safe_int(h.get("star_rating")),
             "Status": str(h.get("call_status") or "BUY").replace("nan", "BUY"),
@@ -2169,13 +2224,15 @@ def render_smallcase(sc: dict):
             # Fetch and cache stock info in session_state
             if lookup_clicked and ticker_input:
                 with st.spinner(f"Fetching info for {ticker_input.upper()}..."):
-                    info = fin.fetch_stock_info(ticker_input.strip())
-                    st.session_state[lookup_key] = {
-                        "ticker": ticker_input.strip().upper(),
-                        "name": info.get("long_name", ticker_input.strip().upper()),
-                        "industry": info.get("industry", ""),
-                        "sector": info.get("sector", ""),
-                    }
+                    m = match_ticker(ticker_input)
+                    if m["ticker"]:
+                        st.session_state[lookup_key] = {
+                            "ticker": m["ticker"], "name": m["name"] or m["ticker"],
+                            "industry": "", "sector": "",
+                        }
+                    else:
+                        st.session_state.pop(lookup_key, None)
+                        show_ticker_problem(ticker_input.strip(), m["options"])
 
             # Pre-fill defaults from lookup
             looked_up = st.session_state.get(lookup_key, {})
@@ -2187,7 +2244,8 @@ def render_smallcase(sc: dict):
                 default_industry = looked_up["sector"]
 
             if looked_up:
-                st.success(f"Found: **{default_name}** — {default_industry}")
+                st.success(f"Found: **{default_name}** (`{looked_up['ticker']}`)"
+                           + (f" — {default_industry}" if default_industry else ""))
 
             # Step 2: Date picker outside form for auto-price fetch
             add_buy_date = st.date_input("Date of Buy (open price auto-fetched)",
@@ -2255,9 +2313,15 @@ def render_smallcase(sc: dict):
                     new_call = {"call_type": add_type, "star_rating": int(add_stars),
                                 "call_status": "BUY", "target_price": float(add_target)}
 
+                add_anyway = st.checkbox("Add even if no live price is found",
+                                         key=f"add_anyway_{sc_id}",
+                                         help="For new listings Yahoo doesn't carry yet")
                 add_submitted = st.form_submit_button("Add Stock")
-                if add_submitted and ticker_input:
-                    ticker_clean = ticker_input.strip().upper()
+                add_match = match_ticker(ticker_input) if add_submitted and ticker_input else None
+                if add_match and not add_match["ticker"] and not add_anyway:
+                    show_ticker_problem(ticker_input.strip(), add_match["options"])
+                elif add_match:
+                    ticker_clean = add_match["ticker"] or ticker_input.strip().upper()
                     if auto_calc:
                         price_for_calc = buy_price if buy_price > 0 else 1
                         units = fin.calculate_units(weightage, total_amount, price_for_calc)
@@ -2311,6 +2375,14 @@ def render_smallcase(sc: dict):
     if table.empty:
         st.warning("Could not build table. Check your data.")
         return
+
+    no_price = table[table["_no_price"]]
+    if not no_price.empty:
+        st.warning("⚠️ No live price for: "
+                   + ", ".join(f"{r['Scrip Name']} (`{r['Ticker']}`)"
+                               for _, r in no_price.iterrows())
+                   + ". These show your buy price, so their P/L reads 0. If it persists after "
+                     "🔄 Refresh Prices, the ticker is probably wrong.")
 
     # Summary metrics
     total_inv = table["Invested Amount"].sum()
@@ -4333,12 +4405,15 @@ def _client_add_stock(cid: int):
         with l2:
             st.markdown("<br>", unsafe_allow_html=True)
             if st.button("🔍 Lookup", key=f"cl_lk_{cid}") and tick.strip():
-                info = fin.fetch_stock_info(tick.strip())
-                st.session_state[lk] = {"ticker": tick.strip().upper(),
-                                        "name": info.get("long_name", tick.strip().upper())}
+                m = match_ticker(tick)
+                if m["ticker"]:
+                    st.session_state[lk] = {"ticker": m["ticker"], "name": m["name"] or m["ticker"]}
+                else:
+                    st.session_state.pop(lk, None)
+                    show_ticker_problem(tick.strip(), m["options"])
         found = st.session_state.get(lk, {})
         if found:
-            st.success(f"Found: **{found['name']}**")
+            st.success(f"Found: **{found['name']}** (`{found['ticker']}`)")
 
         with st.form(f"cl_add_form_{cid}"):
             f1, f2, f3 = st.columns(3)
@@ -4349,11 +4424,16 @@ def _client_add_stock(cid: int):
             with f3:
                 bp = st.number_input("Buy Price (₹)", min_value=0.0, step=0.5)
             bdate = st.date_input("Buy Date", value=date.today(), key=f"cl_bd_{cid}")
+            cl_anyway = st.checkbox("Add even if no live price is found", key=f"cl_anyway_{cid}")
             if st.form_submit_button("Add Holding", type="primary"):
                 tk = (tick or found.get("ticker", "")).strip().upper()
+                m = match_ticker(tk) if tk else {"ticker": "", "options": []}
                 if not tk or qty <= 0 or bp <= 0:
                     st.error("Ticker, quantity and buy price are all required.")
+                elif not m["ticker"] and not cl_anyway:
+                    show_ticker_problem(tk, m["options"])
                 else:
+                    tk = m["ticker"] or tk
                     db.add_client_holding(cid, tk, nm.strip() or tk, qty, bp,
                                           bdate.strftime("%Y-%m-%d"))
                     st.session_state.pop(lk, None)
