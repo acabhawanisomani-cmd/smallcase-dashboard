@@ -706,7 +706,11 @@ def get_residual_holding(smallcase_id: int) -> dict | None:
 
 def rebalance_residual(smallcase_id: int, total_amount: float,
                        exit_price: float | None = None) -> dict | None:
-    """Auto-adjust LIQUIDCASE to absorb remaining allocation."""
+    """Auto-adjust LIQUIDCASE to absorb remaining allocation.
+
+    exit_price is LIQUIDCASE's market price for the trade. Buying more averages
+    its buy price by quantity; selling leaves the average unchanged.
+    """
     conn = get_connection()
     cur = conn.cursor()
     ph = _ph()
@@ -739,30 +743,40 @@ def rebalance_residual(smallcase_id: int, total_amount: float,
     buy_price = residual["buy_price"]
 
     new_wt = max(0.0, round(100.0 - other_wt_sum, 2))
-    new_units = round((new_wt / 100 * total_amount) / buy_price, 4) if buy_price > 0 else 0
+    price = exit_price if exit_price and exit_price > 0 else buy_price
+    diff_wt = round(new_wt - old_wt, 4)
 
-    delta_units = round(new_units - old_units, 4)
+    # Work in weights, so a change in total_amount is a resize, not a trade
+    if diff_wt > 0 and price > 0:
+        qty = (old_wt / buy_price if buy_price > 0 else 0) + diff_wt / price
+        buy_price = round(new_wt / qty, 2)
+        delta_units = round(diff_wt / 100 * total_amount / price, 4)
+    elif diff_wt < 0 and buy_price > 0:
+        delta_units = round(diff_wt / 100 * total_amount / buy_price, 4)
+    else:
+        delta_units = 0.0
+    new_units = round((new_wt / 100 * total_amount) / buy_price, 4) if buy_price > 0 else 0
 
     # Update the residual holding
     cur.execute(
-        f"UPDATE holdings SET weightage = {ph}, units = {ph}, updated_at = {_now_expr()} WHERE id = {ph}",
-        (new_wt, new_units, residual["id"]),
+        f"UPDATE holdings SET weightage = {ph}, units = {ph}, buy_price = {ph}, "
+        f"updated_at = {_now_expr()} WHERE id = {ph}",
+        (new_wt, new_units, buy_price, residual["id"]),
     )
 
     # Log transaction if units changed
     today = datetime.now().strftime("%Y-%m-%d")
     if delta_units < 0:
-        sell_price = exit_price if exit_price and exit_price > 0 else buy_price
         cur.execute(
             f"INSERT INTO transactions (holding_id, smallcase_id, ticker, action, units, price, transaction_date) "
             f"VALUES ({_ph(7)})",
-            (residual["id"], smallcase_id, RESIDUAL_TICKER, 'SELL', abs(delta_units), sell_price, today),
+            (residual["id"], smallcase_id, RESIDUAL_TICKER, 'SELL', abs(delta_units), price, today),
         )
     elif delta_units > 0:
         cur.execute(
             f"INSERT INTO transactions (holding_id, smallcase_id, ticker, action, units, price, transaction_date) "
             f"VALUES ({_ph(7)})",
-            (residual["id"], smallcase_id, RESIDUAL_TICKER, 'BUY', delta_units, buy_price, today),
+            (residual["id"], smallcase_id, RESIDUAL_TICKER, 'BUY', delta_units, price, today),
         )
 
     conn.commit()

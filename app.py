@@ -671,6 +671,31 @@ def smallcase_min_investable(holdings_df: pd.DataFrame) -> dict | None:
     return best
 
 
+def plan_add(units: float, avg: float, wt: float, add_wt: float, price: float,
+             total_amount: float) -> dict:
+    """Buy add_wt% more at price: new units and quantity-weighted average.
+
+    The tranche is sized on the capital base the position itself was bought on
+    (cost / weight), not on today's Investable Amount. That amount moves with
+    the market, and mixing two bases gives the new shares the wrong quantity
+    and so the wrong pull on the average.
+    """
+    base = units * avg / (wt / 100) if units > 0 and avg > 0 and wt > 0 else total_amount
+    add_units = round(add_wt / 100 * base / price, 4)
+    new_units = round(units + add_units, 4)
+    cost = units * avg + add_units * price
+    return {"add_units": add_units, "units": new_units, "wt": round(wt + add_wt, 4),
+            "avg": round(cost / new_units, 2) if new_units > 0 else 0.0,
+            "old_cost": units * avg, "add_cost": add_units * price}
+
+
+def plan_reduce(units: float, wt: float, new_wt: float) -> dict:
+    """Trim wt% to new_wt%: sells the same fraction of the shares held. The
+    average buy price of what remains does not change."""
+    left = round(units * new_wt / wt, 4) if wt > 0 else 0.0
+    return {"units": left, "sold": round(units - left, 4)}
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def _search_symbols(text: str) -> list[tuple[str, str]]:
     """Indian listings matching a company name: [(ticker, company)], one per
@@ -2620,11 +2645,13 @@ def render_smallcase(sc: dict):
         # Get stop_loss from the raw holdings df (not display table)
         raw_row = holdings[holdings["id"] == h_id]
         sl = float(raw_row["stop_loss"].iloc[0]) if not raw_row.empty and "stop_loss" in raw_row.columns else 0.0
+        # The display table rounds units to 2 decimals; trades need the exact figure
+        exact = not is_design and not raw_row.empty
         return row, {
             "wt": float(row["Weightage %"]),
-            "bp": float(row["Buy Price"]),
+            "bp": float(raw_row["buy_price"].iloc[0]) if exact else float(row["Buy Price"]),
             "ind": str(row["Industry"]),
-            "units": float(row["Units"]),
+            "units": float(raw_row["units"].iloc[0]) if exact else float(row["Units"]),
             "inv": float(row["Invested Amount"]),
             "sl": sl,
         }
@@ -2642,7 +2669,9 @@ def render_smallcase(sc: dict):
             )
 
             with st.form(f"edit_form_{sc_id}_{h_id}"):
-                st.markdown("*Direct replacement — changes overwrite existing values.*")
+                st.markdown("*Direct replacement — changes overwrite existing values. This is for "
+                            "corrections only: for an actual buy or sell use **Add More** or "
+                            "**Reduce**, which update units and average price.*")
                 ec1, ec2 = st.columns(2)
                 with ec1:
                     new_wt = st.number_input("Weightage %", 0.0, 100.0, value=cur["wt"], step=0.5,
@@ -2769,12 +2798,10 @@ def render_smallcase(sc: dict):
 
                 # Preview
                 if add_wt > 0 and add_bp > 0:
-                    add_units = round((add_wt / 100 * total_amount) / add_bp, 4)
-                    new_total_units = cur_avg["units"] + add_units
-                    new_total_wt = cur_avg["wt"] + add_wt
-                    old_cost = cur_avg["units"] * cur_avg["bp"]
-                    new_cost = add_units * add_bp
-                    new_avg_price = round((old_cost + new_cost) / new_total_units, 2) if new_total_units > 0 else 0
+                    p = plan_add(cur_avg["units"], cur_avg["bp"], cur_avg["wt"],
+                                 add_wt, add_bp, total_amount)
+                    add_units, new_total_units, new_total_wt = p["add_units"], p["units"], p["wt"]
+                    old_cost, new_cost, new_avg_price = p["old_cost"], p["add_cost"], p["avg"]
 
                     st.markdown("---")
                     st.markdown("**Preview after averaging:**")
@@ -2801,12 +2828,10 @@ def render_smallcase(sc: dict):
                     if add_wt <= 0 or add_bp <= 0:
                         st.error("Please enter both additional weightage and buy price.")
                     else:
-                        add_units = round((add_wt / 100 * total_amount) / add_bp, 4)
-                        new_total_units = cur_avg["units"] + add_units
-                        new_total_wt = cur_avg["wt"] + add_wt
-                        old_cost = cur_avg["units"] * cur_avg["bp"]
-                        new_cost = add_units * add_bp
-                        new_avg_price = round((old_cost + new_cost) / new_total_units, 2)
+                        p = plan_add(cur_avg["units"], cur_avg["bp"], cur_avg["wt"],
+                                     add_wt, add_bp, total_amount)
+                        add_units, new_total_units, new_total_wt = p["add_units"], p["units"], p["wt"]
+                        new_avg_price = p["avg"]
 
                         db.update_holding(h_id_avg,
                                           weightage=new_total_wt,
@@ -2891,9 +2916,8 @@ def render_smallcase(sc: dict):
                     # Preview
                     wt_diff = cur_red["wt"] - new_wt_red
                     if wt_diff > 0 and red_exit_price > 0:
-                        # New units based on new weightage
-                        new_units_red = round((new_wt_red / 100 * total_amount) / cur_red["bp"], 4) if cur_red["bp"] > 0 else 0
-                        sold_units = round(cur_red["units"] - new_units_red, 4)
+                        p = plan_reduce(cur_red["units"], cur_red["wt"], new_wt_red)
+                        new_units_red, sold_units = p["units"], p["sold"]
                         sell_value = round(sold_units * red_exit_price, 2)
 
                         st.markdown("---")
@@ -2923,12 +2947,13 @@ def render_smallcase(sc: dict):
                     if st.form_submit_button("Reduce & Rebalance"):
                         if new_wt_red >= cur_red["wt"]:
                             st.error("New weightage must be lower than current. Use 'Add More' to increase.")
+                        elif new_wt_red <= 0:
+                            st.error("To sell the whole position use the 🚪 Exit Position tab.")
                         elif red_exit_price <= 0:
                             st.error("Please enter the exit price for sold units.")
                         else:
-                            # Calculate new units based on reduced weightage
-                            new_units_red = round((new_wt_red / 100 * total_amount) / cur_red["bp"], 4) if cur_red["bp"] > 0 else 0
-                            sold_units = round(cur_red["units"] - new_units_red, 4)
+                            p = plan_reduce(cur_red["units"], cur_red["wt"], new_wt_red)
+                            new_units_red, sold_units = p["units"], p["sold"]
 
                             # Update the holding
                             db.update_holding(h_id_red,
